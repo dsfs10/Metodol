@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "human-supervision-experiments"
+version = "0.1.0"
+description = "Planejamento e análise inicial de experimentos de supervisão de agentes"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+supervision-experiments = "human_supervision_experiments.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["human_supervision_experiments*"]
