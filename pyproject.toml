@@ -4,11 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "human-supervision-experiments"
-version = "0.1.0"
-description = "Planejamento e análise inicial de experimentos de supervisão de agentes"
+version = "0.2.0"
+description = "Planejamento, execução (Gemini 4 Hydrogen) e análise estatística de experimentos de supervisão de agentes"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
+
+[project.optional-dependencies]
+runner = ["google-genai>=3.5.0"]
+swebench = ["datasets>=2.19.0", "swebench>=2.0.0"]
+all = ["google-genai>=3.5.0", "datasets>=2.19.0", "swebench>=2.0.0"]
 
 [project.scripts]
 supervision-experiments = "human_supervision_experiments.cli:main"

@@ -1,103 +1,119 @@
 # Experimentos de supervisão de agentes de programação
 
-Estrutura inicial para apoiar o estudo *Impact of Human Supervision on the
-Performance of Autonomous Coding Agents*.
+Infraestrutura completa de planejamento experimental, execução com **Gemini 4 Hydrogen** (`gemini-4-hydrogen`, via Google GenAI Interactions API), avaliação SWE-bench em Docker e análise estatística para o estudo *Impact of Human Supervision on the Performance of Autonomous Coding Agents*.
 
-## O que o artigo propõe
+## Condições experimentais
 
-O estudo compara tarefas de engenharia de software executadas sob quatro
-condições:
+O estudo compara tarefas de engenharia de software sob quatro protocolos operacionais:
 
 - `autonomous`: execução sem intervenção humana (baseline);
-- `checkpoint`: intervenção em pontos definidos previamente;
-- `failure_triggered`: intervenção após critérios de falha definidos;
-- `continuous`: possibilidade de orientação durante toda a execução.
+- `checkpoint`: pausa automática em dois marcos fixos — (1) após `submit_plan` (localização/plano) e (2) antes da submissão final (`submit_patch`, inspeção do `git diff`);
+- `failure_triggered`: pausa automática quando ocorre (1) 3 falhas consecutivas de teste, (2) erro irrecuperável de ferramenta/sintaxe ou (3) loop de comandos repetidos;
+- `continuous`: monitoramento a cada iteração com possibilidade de interrupção/orientação a qualquer passo.
 
-As perguntas de pesquisa tratam da taxa de resolução, eficiência e consumo de
-recursos, efeito da complexidade das tarefas e trade-offs com o esforço humano.
-As métricas propostas são resolução, tempo de execução, iterações, tokens de
-entrada/saída, número de intervenções e tempo de supervisão.
+## Instalação
 
-O texto ainda não especifica o agente, a seleção final do benchmark, os limites
-de cada intervenção ou o ambiente de execução. SWE-bench é citado como opção,
-não como decisão final. Por isso, este repositório prepara a matriz
-experimental e a análise descritiva, mas não executa um agente nem cria
-resultados fictícios.
+- **Somente planejamento e análise estatística** (zero dependências externas, Python ≥ 3.11):
+  nenhuma instalação adicional é necessária.
+- **Execução com Gemini 4 Hydrogen + SWE-bench**:
+  ```bash
+  pip install -e ".[all]"
+  export GEMINI_API_KEY="sua-chave-aqui"
+  ```
+  *(Requer Docker rodando localmente para execução isolada e avaliação oficial do SWE-bench.)*
 
-## Requisitos
+## Fluxo completo do experimento (1 supervisor)
 
-- Python 3.11 ou superior
-- Nenhuma dependência externa para planejar execuções ou resumir resultados
+### 1. Importar o benchmark SWE-bench
 
-## Formato de tarefas
-
-Crie um arquivo JSONL com uma tarefa por linha. Use identificadores e commits
-reais do benchmark escolhido:
-
-```json
-{"task_id":"identificador-da-tarefa","repository":"org/repositorio","base_commit":"sha-do-commit","complexity":"baixa"}
-```
-
-`complexity` é opcional; defina previamente uma escala consistente se for
-utilizá-la na análise. Não inclua credenciais ou dados sensíveis no arquivo.
-
-## Gerar um plano experimental
-
-Na raiz do repositório:
+Use `--dataset full` (SWE-bench completo, 2.294 tarefas), `verified` (500 tarefas) ou `lite` (300 tarefas). Opcionalmente passe `--limit N` para uma subamostra estratificada (por exemplo, para um piloto inicial):
 
 ```bash
-python -m human_supervision_experiments plan \
-  --tasks tasks.jsonl \
+python3 -m human_supervision_experiments fetch-swebench \
+  --dataset full \
+  --output data/swebench_full.jsonl
+```
+
+Os campos de complexidade (`difficulty_tier`, `gold_patch_lines`, `modified_files`) são extraídos automaticamente para estratificação (RQ3), mas o *gold patch* **nunca** é salvo em `tasks.jsonl` nem exibido ao agente ou ao supervisor.
+
+### 2. Gerar plano experimental (1 supervisor, zero carryover)
+
+O modo padrão `single_supervisor` garante que o supervisor veja cada tarefa **no máximo uma vez** (alocação estratificada disjunta entre `checkpoint`, `failure_triggered` e `continuous`), enquanto `autonomous` roda de forma não supervisionada em todas as tarefas para permitir comparação pareada com o baseline:
+
+```bash
+python3 -m human_supervision_experiments plan \
+  --tasks data/swebench_full.jsonl \
   --output results/plan.json \
-  --repetitions 1 \
-  --seed 42
+  --design single_supervisor \
+  --supervisors supervisor_1 \
+  --seed 42 \
+  --trials-template results/trials.csv
 ```
 
-O plano inclui cada combinação tarefa-condição e embaralha, com semente fixa, a
-ordem das condições para cada tarefa e repetição. Ele não executa as tarefas.
-Guarde o plano junto aos resultados para registrar exatamente a matriz usada.
+*(Com ≥3 supervisores, também é suportado `--design latin_square --supervisors sup1 sup2 sup3`.)*
 
-## Resumir resultados coletados
+### 3. Executar com Gemini 4 Hydrogen (`gemini-4-hydrogen`)
 
-Preencha um CSV com uma linha por execução planejada e execute:
+O runner é **retomável** (salva cada execução imediatamente em `results/trials.csv`, `results/trajectories/<trial_id>.json` e `results/predictions/<condition>.jsonl`, pulando automaticamente execuções já concluídas) e grava `results/run_metadata.json` com todos os parâmetros fixos do experimento.
+
+Recomenda-se rodar primeiro o baseline autônomo em lote e depois as execuções supervisionadas em sessões interativas (usando `--limit` para controlar o tamanho de cada sessão):
 
 ```bash
-python -m human_supervision_experiments summarize \
-  --results results/trials.csv \
-  --output results/summary.csv
+# Fase A: baseline autônomo em lote (sem supervisão humana)
+python3 -m human_supervision_experiments run \
+  --plan results/plan.json \
+  --output-dir results \
+  --condition autonomous \
+  --model gemini-4-hydrogen \
+  --thinking-level medium \
+  --max-iterations 30 \
+  --backend docker
+
+# Fase B: execuções supervisionadas interativas (com cronômetro automático de supervision_seconds)
+python3 -m human_supervision_experiments run \
+  --plan results/plan.json \
+  --output-dir results \
+  --condition supervised \
+  --model gemini-4-hydrogen \
+  --thinking-level medium \
+  --max-iterations 30 \
+  --backend docker \
+  --limit 10
 ```
 
-Colunas obrigatórias de `trials.csv`:
+*(Use `--backend local_git` se quiser testar rapidamente em worktrees locais sem Docker.)*
 
-| Coluna | Conteúdo |
-| --- | --- |
-| `trial_id`, `task_id`, `condition`, `repetition` | Identificação conforme o plano |
-| `resolved` | `true` ou `false`, conforme o avaliador do benchmark |
-| `duration_seconds`, `iterations` | Tempo decorrido e iterações do agente |
-| `input_tokens`, `output_tokens` | Tokens reportados pela plataforma |
-| `intervention_count`, `supervision_seconds` | Número de intervenções e tempo humano |
+### 4. Avaliar patches no harness oficial do SWE-bench
 
-O resumo informa taxa de resolução e estatísticas descritivas (média, mediana
-e, quando possível, desvio-padrão) por condição. Campos numéricos vazios são
-tratados como não reportados; valores informados devem ser não negativos. A
-análise inferencial pareada e a estratificação por complexidade ficam para uma
-etapa posterior, depois de definidos o protocolo e o volume de tarefas.
+Avalia cada `results/predictions/<condition>.jsonl` no Docker do SWE-bench e atualiza automaticamente a coluna `resolved` (`true`/`false`) em `results/trials.csv`:
 
-Registre também, em cada execução ou em metadados versionados junto aos dados,
-o agente, modelo/versão, configuração, ambiente, ferramentas disponíveis,
-commit inicial e procedimento de avaliação. Reinicie o estado do repositório
-entre execuções, como previsto no artigo.
+```bash
+python3 -m human_supervision_experiments evaluate \
+  --dataset full \
+  --predictions-dir results/predictions \
+  --trials-csv results/trials.csv \
+  --run-id gemini4_hydrogen_eval \
+  --max-workers 4
+```
+
+### 5. Resumir e gerar análise estatística + tabelas LaTeX (RQ1–RQ4)
+
+```bash
+python3 -m human_supervision_experiments summarize \
+  --results results/trials.csv \
+  --tasks data/swebench_full.jsonl \
+  --output results/summary.csv
+
+python3 -m human_supervision_experiments analyze \
+  --results results/trials.csv \
+  --tasks data/swebench_full.jsonl \
+  --output-json results/analysis.json \
+  --output-markdown results/analysis.md \
+  --output-latex results/tables.tex
+```
 
 ## Testes
 
 ```bash
-python -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v
 ```
-
-## Próximas decisões do protocolo
-
-Antes da coleta principal, documente: (1) benchmark e subconjunto de tarefas;
-(2) agente, modelo e versões; (3) critérios operacionais para checkpoint e
-falha; (4) o que o supervisor pode ver e fazer; (5) procedimento de avaliação
-de resolução; e (6) como medir tempo e esforço humano. Essas decisões precisam
-ser iguais e rastreáveis entre condições.
