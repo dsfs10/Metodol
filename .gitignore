@@ -5,5 +5,10 @@ __pycache__/
 venv/
 build/
 dist/
-results/
 .coverage
+logs/
+results*/
+**/repo_cache/
+**/workspaces/
+data/**
+gemini-*__*.json

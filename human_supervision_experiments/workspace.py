@@ -12,8 +12,12 @@ from pathlib import Path
 
 MAX_TOOL_OUTPUT_CHARS = 12_000
 
+# Match actual test runner invocations at the start of a command segment (avoid matching `find / -name pytest`).
 TEST_COMMAND_RE = re.compile(
-    r"(^|\s|&&|;|\|)(pytest|py\.test|tox|nosetests|python3?\s+-m\s+(pytest|unittest)|\.?/runtests\.py|python3?\s+.*runtests\.py)\b"
+    r"(?:^|&&|;|\|\|)\s*(?:[A-Za-z_][A-Za-z0-9_]*=[^\s]+\s+)*"
+    r"(?:pytest|py\.test|tox|nosetests|"
+    r"(?:[\w./-]*python3?(?:\.\d+)?)\s+(?:-m\s+(?:pytest|unittest)|(?:[\w./-]*runtests\.py))|"
+    r"(?:\./)?(?:[\w./-]*/)?runtests\.py)\b"
 )
 SYNTAX_OR_IMPORT_ERROR_RE = re.compile(
     r"(SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError):"
@@ -22,6 +26,12 @@ SYNTAX_OR_IMPORT_ERROR_RE = re.compile(
 
 def is_test_command(command: str) -> bool:
     return bool(TEST_COMMAND_RE.search(command))
+
+
+def swebench_docker_image_for_task(task_id: str) -> str:
+    """Derive the standard SWE-bench Docker Hub image name for an instance_id."""
+    normalized = task_id.lower().replace("__", "_1776_")
+    return f"swebench/sweb.eval.x86_64.{normalized}:latest"
 
 
 @dataclass
@@ -172,15 +182,29 @@ class RepoWorkspace:
                 has_syntax_or_tool_error=True,
             )
 
-    def get_patch(self) -> str:
+    def get_patch(self, path: str | None = None) -> str:
+        cmd = ["git", "diff"]
+        if path:
+            target = self._safe_path(path)
+            cmd.extend(["--", str(target.relative_to(self.repo_dir))])
         proc = subprocess.run(
-            ["git", "diff"],
+            cmd,
             cwd=self.repo_dir,
             capture_output=True,
             text=True,
             check=False,
         )
         return proc.stdout
+
+    def git_status(self) -> str:
+        proc = subprocess.run(
+            ["git", "status", "-s"],
+            cwd=self.repo_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.stdout.strip() or "(clean working tree)"
 
     def diff_stat(self) -> str:
         proc = subprocess.run(
@@ -192,12 +216,16 @@ class RepoWorkspace:
         )
         return proc.stdout.strip() or "(no uncommitted changes)"
 
+    def workspace_fingerprint(self) -> tuple[str, str]:
+        """Snapshot working tree state to verify supervisor read-only compliance."""
+        return (self.git_status(), self.get_patch())
+
     def cleanup(self) -> None:
         pass
 
 
 class LocalGitWorkspace(RepoWorkspace):
-    """Isolated temporary git worktree checked out at exact base_commit."""
+    """Isolated git worktree checked out at exact base_commit."""
 
     def __init__(
         self,
@@ -206,20 +234,46 @@ class LocalGitWorkspace(RepoWorkspace):
         cache_dir: Path,
         command_timeout: int = 120,
         source_repo_path: Path | None = None,
+        workspace_dir: Path | None = None,
     ) -> None:
         self.repository = repository
         self.base_commit = base_commit
         self.cache_dir = cache_dir
-        self._temp_dir = Path(tempfile.mkdtemp(prefix="sup_exp_wt_"))
         self._mirror_dir = self._ensure_repo_cache(repository, cache_dir, source_repo_path)
 
+        if workspace_dir is not None:
+            workspace_dir = workspace_dir.resolve()
+            if workspace_dir.exists():
+                subprocess.run(
+                    ["git", "-C", str(self._mirror_dir), "worktree", "remove", "--force", str(workspace_dir)],
+                    capture_output=True,
+                    check=False,
+                )
+                shutil.rmtree(workspace_dir, ignore_errors=True)
+            subprocess.run(
+                ["git", "-C", str(self._mirror_dir), "worktree", "prune"],
+                capture_output=True,
+                check=False,
+            )
+            # If root/nobody-owned files from a prior container crash could not be deleted,
+            # pick a fresh sibling directory so `git worktree add` never fails with exit 128.
+            candidate = workspace_dir
+            suffix = 2
+            while candidate.exists():
+                candidate = workspace_dir.parent / f"{workspace_dir.name}__r{suffix}"
+                suffix += 1
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+            self._worktree_dir = candidate
+        else:
+            self._worktree_dir = Path(tempfile.mkdtemp(prefix="sup_exp_wt_"))
+
         subprocess.run(
-            ["git", "-C", str(self._mirror_dir), "worktree", "add", "--detach", str(self._temp_dir), base_commit],
+            ["git", "-C", str(self._mirror_dir), "worktree", "add", "--detach", str(self._worktree_dir), base_commit],
             check=True,
             capture_output=True,
             text=True,
         )
-        super().__init__(self._temp_dir, command_timeout=command_timeout)
+        super().__init__(self._worktree_dir, command_timeout=command_timeout)
 
     @staticmethod
     def _ensure_repo_cache(repository: str, cache_dir: Path, source_repo_path: Path | None) -> Path:
@@ -268,12 +322,12 @@ class LocalGitWorkspace(RepoWorkspace):
 
     def cleanup(self) -> None:
         subprocess.run(
-            ["git", "-C", str(self._mirror_dir), "worktree", "remove", "--force", str(self._temp_dir)],
+            ["git", "-C", str(self._mirror_dir), "worktree", "remove", "--force", str(self._worktree_dir)],
             capture_output=True,
             check=False,
         )
-        if self._temp_dir.exists():
-            shutil.rmtree(self._temp_dir, ignore_errors=True)
+        if self._worktree_dir.exists():
+            shutil.rmtree(self._worktree_dir, ignore_errors=True)
 
 
 class DockerWorkspace(LocalGitWorkspace):
@@ -287,6 +341,8 @@ class DockerWorkspace(LocalGitWorkspace):
         docker_image: str = "python:3.11-slim",
         command_timeout: int = 120,
         source_repo_path: Path | None = None,
+        workspace_dir: Path | None = None,
+        task_id: str | None = None,
     ) -> None:
         super().__init__(
             repository=repository,
@@ -294,9 +350,32 @@ class DockerWorkspace(LocalGitWorkspace):
             cache_dir=cache_dir,
             command_timeout=command_timeout,
             source_repo_path=source_repo_path,
+            workspace_dir=workspace_dir,
         )
-        self.docker_image = docker_image
+        self.docker_image = self._resolve_docker_image(docker_image, task_id)
         self.container_id = self._start_container()
+
+    @staticmethod
+    def _resolve_docker_image(docker_image: str, task_id: str | None) -> str:
+        if docker_image != "auto" or not task_id:
+            return docker_image
+        candidate = swebench_docker_image_for_task(task_id)
+        inspect_proc = subprocess.run(
+            ["docker", "image", "inspect", candidate],
+            capture_output=True,
+            check=False,
+        )
+        if inspect_proc.returncode == 0:
+            return candidate
+        pull_proc = subprocess.run(
+            ["docker", "pull", candidate],
+            capture_output=True,
+            check=False,
+        )
+        if pull_proc.returncode == 0:
+            return candidate
+        print(f"  [docker] SWE-bench image '{candidate}' unavailable; falling back to python:3.11-slim")
+        return "python:3.11-slim"
 
     def _start_container(self) -> str:
         proc = subprocess.run(
@@ -323,9 +402,16 @@ class DockerWorkspace(LocalGitWorkspace):
 
     def run_shell(self, command: str) -> ToolExecutionResult:
         test_run = is_test_command(command)
+        # Automatically put SWE-bench conda testbed env on PATH if present inside the image.
+        wrapped = (
+            'if [ -d /opt/miniconda3/envs/testbed/bin ]; then '
+            'export PATH="/opt/miniconda3/envs/testbed/bin:$PATH"; '
+            'fi; '
+            + command
+        )
         try:
             proc = subprocess.run(
-                ["docker", "exec", self.container_id, "bash", "-lc", command],
+                ["docker", "exec", self.container_id, "bash", "-lc", wrapped],
                 capture_output=True,
                 text=True,
                 timeout=self.command_timeout,
@@ -353,5 +439,19 @@ class DockerWorkspace(LocalGitWorkspace):
             )
 
     def cleanup(self) -> None:
+        # Remove container-created cache artifacts (often owned by root/nobody) before removing container.
+        subprocess.run(
+            [
+                "docker",
+                "exec",
+                self.container_id,
+                "bash",
+                "-lc",
+                "chmod -R a+rwx /workspace 2>/dev/null || true; "
+                "rm -rf /workspace/.pytest_cache /workspace/.mypy_cache /workspace/.tox 2>/dev/null || true",
+            ],
+            capture_output=True,
+            check=False,
+        )
         subprocess.run(["docker", "rm", "-f", self.container_id], capture_output=True, check=False)
         super().cleanup()

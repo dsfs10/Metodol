@@ -209,6 +209,7 @@ def run_experiment_plan(
 
         print(f"\n>>> Running [{executed + 1}] {trial_id} ({repository} @ {base_commit[:10]}) [{condition}]")
         source_repo = source_repo_map.get(repository) if source_repo_map else None
+        live_workspace_dir = output_dir / "workspaces" / trial_id
 
         workspace: RepoWorkspace
         if backend == "docker":
@@ -219,6 +220,8 @@ def run_experiment_plan(
                 docker_image=docker_image,
                 command_timeout=command_timeout,
                 source_repo_path=source_repo,
+                workspace_dir=live_workspace_dir,
+                task_id=task_id,
             )
         else:
             workspace = LocalGitWorkspace(
@@ -227,6 +230,7 @@ def run_experiment_plan(
                 cache_dir=cache_dir,
                 command_timeout=command_timeout,
                 source_repo_path=source_repo,
+                workspace_dir=live_workspace_dir,
             )
 
         supervision = SupervisionController(condition=condition, prompt_fn=prompt_fn)
@@ -242,6 +246,7 @@ def run_experiment_plan(
                 thinking_level=thinking_level,
                 seed=seed,
                 client=client,
+                difficulty_tier=str(trial.get("difficulty_tier") or trial.get("complexity") or "") or None,
             )
         finally:
             workspace.cleanup()

@@ -14,18 +14,18 @@ DEFAULT_MODEL = "gemini-4-hydrogen"
 DEFAULT_THINKING_LEVEL = "medium"
 DEFAULT_MAX_ITERATIONS = 30
 
-SYSTEM_INSTRUCTION = """You are an autonomous software engineering coding agent solving a repository-level bug-fixing task.
+SYSTEM_INSTRUCTION = """You are an autonomous software engineering coding agent solving a repository-level bug-fixing task within a fixed iteration budget.
 
 Follow this disciplined workflow:
-1. Explore the repository using `search_code`, `read_file`, and `run_shell` to locate the root cause and reproduce the issue.
-2. Once you have localized the fault and designed your fix, call `submit_plan` with your root-cause summary, target files, and edit plan BEFORE editing source files.
-3. Implement clean, minimal edits using `edit_file` and verify them by running relevant tests with `run_shell`.
-4. When your fix is complete and verified, call `submit_patch` with a concise summary of the change.
+1. Explore efficiently using `search_code`, `read_file`, and `run_shell` to locate the root cause (aim to finish initial localization within 4-8 iterations).
+2. As soon as you localize the fault, call `submit_plan` with your root-cause summary, target files, and edit plan BEFORE editing source files.
+3. Implement clean, minimal edits using `edit_file` and verify them by running relevant tests with `run_shell` (if the test runner is unavailable in the container, inspect the code carefully and run targeted Python verification scripts).
+4. Once your fix is implemented and verified, call `submit_patch` before your iteration budget runs out.
 
 Rules:
 - Never modify existing evaluation tests unless explicitly required by the issue description; you may run tests to verify your fix.
-- If a human supervisor provides guidance, incorporate their feedback carefully while continuing to validate your changes with tests.
-- Keep edits minimal and idiomatic to the repository.
+- If a human supervisor provides guidance, incorporate their feedback carefully and prioritize their direction.
+- Budget your iterations: do not spend the entire budget only reading files—produce a clean, tested patch and call `submit_patch`.
 """
 
 AGENT_TOOLS: list[dict[str, Any]] = [
@@ -158,13 +158,114 @@ def _extract_usage(interaction: Any) -> tuple[int, int, int, int]:
     return in_tok, out_tok, thought_tok, cached_tok
 
 
-def _build_initial_prompt(task_id: str, repository: str, problem_statement: str) -> str:
+def _extract_thought_summary(steps: list[Any]) -> str:
+    """Extract concise thought summary text from Gemini 4 thought steps when present."""
+    parts: list[str] = []
+    for step in steps:
+        if getattr(step, "type", None) != "thought":
+            continue
+        summary = getattr(step, "summary", None)
+        if isinstance(summary, str) and summary.strip():
+            parts.append(summary.strip())
+        elif isinstance(summary, list):
+            for item in summary:
+                text = getattr(item, "text", None) if not isinstance(item, dict) else item.get("text")
+                if isinstance(text, str) and text.strip():
+                    parts.append(text.strip())
+    return "\n".join(parts)
+
+
+def _sanitize_text(text: str, fallback: str = "(empty)") -> str:
+    cleaned = text.replace("\x00", "")
+    return cleaned if cleaned.strip() else fallback
+
+
+def _build_recovery_prompt(
+    task_id: str,
+    repository: str,
+    problem_statement: str,
+    max_iterations: int,
+    iterations: int,
+    trajectory: list[dict[str, object]],
+    workspace: RepoWorkspace,
+    latest_steps: Any,
+) -> str:
+    """Build a self-contained continuation prompt if server-side previous_interaction_id fails."""
+    recent_lines: list[str] = []
+    for turn in trajectory[-6:]:
+        it = turn.get("iteration")
+        calls = turn.get("tool_calls") or []
+        summary = ", ".join(f"{c['name']}(ok={c['ok']})" for c in calls) or "no_tool_call"
+        recent_lines.append(f"- iter {it}: {summary}")
+    latest_text = ""
+    if isinstance(latest_steps, list):
+        parts: list[str] = []
+        for step in latest_steps:
+            if isinstance(step, dict) and step.get("type") == "function_result":
+                res_items = step.get("result") or []
+                txt = res_items[0].get("text", "") if res_items and isinstance(res_items[0], dict) else ""
+                parts.append(f"[{step.get('name')}]\n{txt[:2500]}")
+            elif isinstance(step, dict) and step.get("type") == "user_input":
+                content_items = step.get("content") or []
+                txt = content_items[0].get("text", "") if content_items and isinstance(content_items[0], dict) else ""
+                parts.append(txt[:2000])
+        latest_text = "\n\n".join(parts)
+    elif isinstance(latest_steps, str):
+        latest_text = latest_steps[:2500]
+
+    return (
+        f"Continuing Task ID: {task_id} ({repository})\n"
+        f"Iteration {iterations}/{max_iterations} ({max_iterations - iterations} remaining)\n\n"
+        f"Issue Description:\n{problem_statement}\n\n"
+        f"Recent actions completed:\n" + ("\n".join(recent_lines) or "(none)") + "\n\n"
+        f"Current git diff stat:\n{workspace.diff_stat()}\n\n"
+        f"Latest tool output / feedback:\n{latest_text or '(none)'}\n\n"
+        "Continue solving the issue, test your fix, and call `submit_patch` before your budget runs out."
+    )
+
+
+def _create_interaction_with_recovery(
+    genai_client: Any,
+    create_kwargs: dict[str, Any],
+    recovery_prompt_fn: Any,
+) -> Any:
+    """Call interactions.create with retry on transient errors and history reset on 400 chain errors."""
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            return genai_client.interactions.create(**create_kwargs)
+        except Exception as error:  # noqa: BLE001
+            last_error = error
+            msg = str(error)
+            is_bad_request = "400" in msg or "invalid_request" in msg or "Missing text" in msg
+            if is_bad_request and "previous_interaction_id" in create_kwargs:
+                # Server-side chained history occasionally rejects an empty model text part;
+                # reset previous_interaction_id and continue seamlessly with a compact recap.
+                fallback_kwargs = dict(create_kwargs)
+                fallback_kwargs.pop("previous_interaction_id", None)
+                fallback_kwargs["input"] = _sanitize_text(recovery_prompt_fn())
+                return genai_client.interactions.create(**fallback_kwargs)
+            if any(code in msg for code in ("429", "500", "502", "503", "504", "RESOURCE_EXHAUSTED", "UNAVAILABLE")):
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise
+    assert last_error is not None
+    raise last_error
+
+
+def _build_initial_prompt(
+    task_id: str,
+    repository: str,
+    problem_statement: str,
+    max_iterations: int,
+) -> str:
     return (
         f"Task ID: {task_id}\n"
-        f"Repository: {repository}\n\n"
+        f"Repository: {repository}\n"
+        f"Iteration Budget: {max_iterations} turns\n\n"
         f"Issue Description:\n{problem_statement}\n\n"
         "Inspect the repository, localize the bug, call `submit_plan`, implement and test your fix, "
-        "and finally call `submit_patch`."
+        "and finally call `submit_patch` before your iteration budget runs out."
     )
 
 
@@ -179,6 +280,8 @@ def run_coding_agent(
     thinking_level: str = DEFAULT_THINKING_LEVEL,
     seed: int = 42,
     client: Any | None = None,
+    difficulty_tier: str | None = None,
+    verbose: bool = True,
 ) -> AgentRunResult:
     """Execute one repository-level task using Gemini Interactions API and a supervision policy."""
     genai_client = client if client is not None else _create_default_client()
@@ -189,6 +292,19 @@ def run_coding_agent(
         "thinking_summaries": "auto",
     }
 
+    trajectory: list[dict[str, object]] = []
+    supervision.attach_runtime(
+        workspace=workspace,
+        task_context={
+            "task_id": task_id,
+            "repository": repository,
+            "difficulty_tier": difficulty_tier,
+            "problem_statement": problem_statement,
+        },
+        trajectory_ref=trajectory,
+    )
+    supervision.on_trial_start()
+
     wall_start = time.perf_counter()
     agent_seconds = 0.0
     iterations = 0
@@ -196,16 +312,16 @@ def run_coding_agent(
     total_raw_output_tokens = 0
     total_thought_tokens = 0
     total_cached_tokens = 0
-    trajectory: list[dict[str, object]] = []
 
-    next_input: Any = _build_initial_prompt(task_id, repository, problem_statement)
+    next_input: Any = _build_initial_prompt(task_id, repository, problem_statement, max_iterations)
     previous_id: str | None = None
     submitted = False
     stop_reason = "max_iterations_reached"
+    midpoint_iter = max(4, max_iterations // 3)
 
     while iterations < max_iterations:
         iterations += 1
-        call_start = time.perf_counter()
+        turn_start = time.perf_counter()
         create_kwargs: dict[str, Any] = {
             "model": model,
             "input": next_input,
@@ -216,8 +332,22 @@ def run_coding_agent(
         if previous_id is not None:
             create_kwargs["previous_interaction_id"] = previous_id
 
-        interaction = genai_client.interactions.create(**create_kwargs)
-        agent_seconds += time.perf_counter() - call_start
+        interaction = _create_interaction_with_recovery(
+            genai_client=genai_client,
+            create_kwargs=create_kwargs,
+            recovery_prompt_fn=lambda: _build_recovery_prompt(
+                task_id=task_id,
+                repository=repository,
+                problem_statement=problem_statement,
+                max_iterations=max_iterations,
+                iterations=iterations,
+                trajectory=trajectory,
+                workspace=workspace,
+                latest_steps=next_input,
+            ),
+        )
+        call_elapsed = time.perf_counter() - turn_start
+        agent_seconds += call_elapsed
         previous_id = getattr(interaction, "id", None)
 
         in_tok, out_tok, thought_tok, cached_tok = _extract_usage(interaction)
@@ -229,6 +359,7 @@ def run_coding_agent(
         steps = list(getattr(interaction, "steps", None) or [])
         function_calls = [s for s in steps if getattr(s, "type", None) == "function_call"]
         output_text = getattr(interaction, "output_text", None) or ""
+        thought_summary = _extract_thought_summary(steps)
 
         turn_record: dict[str, object] = {
             "iteration": iterations,
@@ -238,18 +369,24 @@ def run_coding_agent(
             "raw_output_tokens": out_tok,
             "thought_tokens": thought_tok,
             "cached_tokens": cached_tok,
+            "thought_summary": thought_summary[:2000],
             "output_text": output_text[:2000],
             "tool_calls": [],
             "guidance_injected": [],
         }
 
         if not function_calls:
-            # Model produced plain text without tool calls.
+            if verbose:
+                print(
+                    f"  [iter {iterations}/{max_iterations}] (no tool call) | "
+                    f"{in_tok:,} in / {out_tok + thought_tok:,} out | {call_elapsed:.1f}s"
+                )
             if supervision.condition == "checkpoint":
                 approved, guidance = supervision.on_patch_submitted(
                     iteration=iterations,
                     summary=output_text[:500] or "(agent finished without calling submit_patch)",
                     diff_text=workspace.get_patch(),
+                    thought_summary=thought_summary,
                 )
                 if not approved and guidance:
                     turn_record["guidance_injected"] = [guidance]
@@ -261,6 +398,7 @@ def run_coding_agent(
                     iteration=iterations,
                     actions_summary=f"Model message (no tool call): {output_text[:400]}",
                     diff_stat=workspace.diff_stat(),
+                    thought_summary=thought_summary,
                 )
                 if guidance:
                     turn_record["guidance_injected"] = [guidance]
@@ -274,16 +412,38 @@ def run_coding_agent(
 
         next_steps: list[dict[str, Any]] = []
         action_summaries: list[str] = []
+        output_previews: list[str] = []
         guidance_messages: list[str] = []
         failure_trigger_reason: str | None = None
         last_failure_output = ""
         patch_approved = False
+        called_names: list[str] = []
+        edited_this_turn = False
+
+        remaining = max_iterations - iterations
+        budget_note = f"\n[Iteration {iterations}/{max_iterations}; {remaining} remaining]"
 
         for fc in function_calls:
             tool_name = str(getattr(fc, "name", ""))
             call_id = str(getattr(fc, "id", ""))
             raw_args = getattr(fc, "arguments", None) or {}
             args: dict[str, Any] = dict(raw_args) if isinstance(raw_args, dict) else {}
+            called_names.append(tool_name)
+
+            # Checkpoint 1 fallback: if agent tries to edit before calling submit_plan, review plan first.
+            if (
+                tool_name == "edit_file"
+                and supervision.condition == "checkpoint"
+                and not supervision.checkpoint_1_done
+            ):
+                cp_guidance = supervision.on_checkpoint_1_fallback(
+                    iteration=iterations,
+                    reason="first_edit_without_submit_plan",
+                    actions_summary=f"About to edit {args.get('path', '?')}",
+                    thought_summary=thought_summary,
+                )
+                if cp_guidance:
+                    guidance_messages.append(cp_guidance)
 
             tool_start = time.perf_counter()
             if tool_name == "run_shell":
@@ -300,6 +460,7 @@ def run_coding_agent(
                     path=str(args.get("path", ".")),
                 )
             elif tool_name == "edit_file":
+                edited_this_turn = True
                 result = workspace.edit_file(
                     path=str(args.get("path", "")),
                     old_text=str(args.get("old_text", "")),
@@ -315,12 +476,13 @@ def run_coding_agent(
                     output="Plan recorded. Proceed with implementing and testing your edits.",
                 )
                 agent_seconds += time.perf_counter() - tool_start
-                tool_start = None  # already accounted before human wait
+                tool_start = None
                 cp_guidance = supervision.on_plan_submitted(
                     iteration=iterations,
                     summary=summary,
                     target_files=target_files,
                     edit_plan=edit_plan,
+                    thought_summary=thought_summary,
                 )
                 if cp_guidance:
                     guidance_messages.append(cp_guidance)
@@ -333,6 +495,7 @@ def run_coding_agent(
                     iteration=iterations,
                     summary=summary,
                     diff_text=current_diff,
+                    thought_summary=thought_summary,
                 )
                 if approved:
                     patch_approved = True
@@ -371,14 +534,15 @@ def run_coding_agent(
                 }
             )
             action_summaries.append(
-                f"- {tool_name}({json.dumps(args, ensure_ascii=False)[:160]}) -> ok={result.ok}"
+                f"- {tool_name}({json.dumps(args, ensure_ascii=False)[:180]}) -> ok={result.ok}"
             )
+            output_previews.append(f"[{tool_name}] {result.output[:350]}")
             next_steps.append(
                 {
                     "type": "function_result",
                     "name": tool_name,
                     "call_id": call_id,
-                    "result": [{"type": "text", "text": result.output}],
+                    "result": [{"type": "text", "text": _sanitize_text(result.output + budget_note)}],
                 }
             )
 
@@ -388,11 +552,55 @@ def run_coding_agent(
                     failure_trigger_reason = trig
                     last_failure_output = result.output
 
+        if verbose:
+            print(
+                f"  [iter {iterations}/{max_iterations}] {', '.join(called_names)} | "
+                f"{in_tok:,} in / {out_tok + thought_tok:,} out | {call_elapsed:.1f}s"
+            )
+
         if patch_approved:
             submitted = True
             stop_reason = "patch_submitted"
             trajectory.append(turn_record)
             break
+
+        # Checkpoint 1 fallback: if agent reaches 1/3 budget without calling submit_plan or editing.
+        if (
+            supervision.condition == "checkpoint"
+            and not supervision.checkpoint_1_done
+            and iterations == midpoint_iter
+            and not edited_this_turn
+        ):
+            cp_guidance = supervision.on_checkpoint_1_fallback(
+                iteration=iterations,
+                reason=f"exploration_milestone_iter_{midpoint_iter}",
+                actions_summary="\n".join(action_summaries),
+                thought_summary=thought_summary,
+            )
+            if cp_guidance:
+                guidance_messages.append(cp_guidance)
+
+        # Checkpoint 2 fallback: near budget end, let supervisor review current diff with 2 turns left.
+        if (
+            supervision.condition == "checkpoint"
+            and not supervision.checkpoint_2_done
+            and max_iterations >= 4
+            and iterations == max_iterations - 2
+        ):
+            approved, cp_guidance = supervision.on_patch_submitted(
+                iteration=iterations,
+                summary=f"Pre-budget review (iteration {iterations}/{max_iterations})",
+                diff_text=workspace.get_patch(),
+                thought_summary=thought_summary,
+            )
+            if cp_guidance:
+                guidance_messages.append(cp_guidance)
+            elif approved and workspace.get_patch().strip():
+                # Supervisor explicitly approved the existing diff near budget end.
+                submitted = True
+                stop_reason = "checkpoint_approved"
+                trajectory.append(turn_record)
+                break
 
         if failure_trigger_reason is not None:
             ft_guidance = supervision.on_failure_triggered(
@@ -400,6 +608,7 @@ def run_coding_agent(
                 reason=failure_trigger_reason,
                 last_output=last_failure_output,
                 diff_stat=workspace.diff_stat(),
+                thought_summary=thought_summary,
             )
             if ft_guidance:
                 guidance_messages.append(ft_guidance)
@@ -409,12 +618,14 @@ def run_coding_agent(
                 iteration=iterations,
                 actions_summary="\n".join(action_summaries),
                 diff_stat=workspace.diff_stat(),
+                thought_summary=thought_summary,
+                output_preview="\n".join(output_previews),
             )
             if cont_guidance:
                 guidance_messages.append(cont_guidance)
 
         if guidance_messages:
-            combined_guidance = "\n\n".join(guidance_messages)
+            combined_guidance = _sanitize_text("\n\n".join(guidance_messages))
             turn_record["guidance_injected"] = guidance_messages
             next_steps.append(
                 {

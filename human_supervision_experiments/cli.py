@@ -211,7 +211,11 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--max-iterations", type=int, default=DEFAULT_MAX_ITERATIONS)
     run.add_argument("--seed", type=int, default=42)
     run.add_argument("--backend", choices=("local_git", "docker"), default="docker")
-    run.add_argument("--docker-image", default="python:3.11-slim")
+    run.add_argument(
+        "--docker-image",
+        default="auto",
+        help="imagem Docker ('auto' usa imagem oficial SWE-bench da tarefa com fallback para python:3.11-slim)",
+    )
     run.add_argument("--repo-cache", type=Path, default=None)
     run.add_argument("--command-timeout", type=int, default=120)
     run.add_argument("--limit", type=int, default=None, help="executar no máximo N trials nesta sessão")

@@ -16,7 +16,7 @@ from human_supervision_experiments.swebench_loader import (
     fetch_swebench_tasks,
 )
 from human_supervision_experiments.tasks import Task
-from human_supervision_experiments.workspace import LocalGitWorkspace, ToolExecutionResult
+from human_supervision_experiments.workspace import LocalGitWorkspace, ToolExecutionResult, is_test_command
 
 
 class FakeInteractionsResource:
@@ -331,3 +331,203 @@ class SupervisionAndAgentTests(unittest.TestCase):
             )
             self.assertEqual(stats2["executed"], 0)
             self.assertEqual(stats2["skipped"], 1)
+
+    def test_test_command_detection_accuracy(self) -> None:
+        self.assertTrue(is_test_command("pytest tests/test_foo.py"))
+        self.assertTrue(is_test_command("./tests/runtests.py expressions_window"))
+        self.assertTrue(is_test_command("python3 -m unittest discover -s tests"))
+        self.assertTrue(is_test_command("DJANGO_SETTINGS_MODULE=x pytest -k add"))
+        # Must NOT treat searching for pytest binary as a test execution
+        self.assertFalse(is_test_command("which python; find / -name pytest 2>/dev/null"))
+        self.assertFalse(is_test_command("git grep pytest"))
+
+    def test_interactive_review_console_commands_and_guardrail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            src_repo = d / "src_repo"
+            base_commit = _init_sample_git_repo(src_repo)
+            ws = LocalGitWorkspace(
+                "org/calc",
+                base_commit,
+                d / "cache",
+                source_repo_path=src_repo,
+                workspace_dir=d / "workspaces" / "trial_1",
+            )
+            try:
+                ws.edit_file("calc.py", "    return a - b", "    return a + b")
+                outputs: list[str] = []
+                inputs = iter(
+                    [
+                        "/issue",
+                        "/path",
+                        "/files",
+                        "/file calc.py 1 10",
+                        "/search return",
+                        "/diff",
+                        "/m",
+                        "Line 1 of feedback",
+                        "Line 2 of feedback",
+                        ".",
+                    ]
+                )
+                sup = SupervisionController(
+                    "checkpoint",
+                    workspace=ws,
+                    task_context={
+                        "task_id": "org__calc-1",
+                        "repository": "org/calc",
+                        "problem_statement": "add() should sum a and b",
+                    },
+                    input_fn=lambda _p: next(inputs),
+                    output_fn=outputs.append,
+                    use_color=False,
+                )
+                approved, guidance = sup.on_patch_submitted(
+                    iteration=5,
+                    summary="Fixed add",
+                    diff_text=ws.get_patch(),
+                )
+                self.assertFalse(approved)
+                self.assertEqual(guidance, "Line 1 of feedback\nLine 2 of feedback")
+                self.assertEqual(sup.intervention_count, 1)
+                self.assertEqual(
+                    sup.events[0].review_commands_used,
+                    ["/issue", "/path", "/files", "/file", "/search", "/diff", "/m"],
+                )
+                self.assertFalse(sup.events[0].direct_edit_detected)
+                joined = "\n".join(outputs)
+                self.assertIn("add() should sum a and b", joined)
+                self.assertIn("+    return a + b", joined)
+                self.assertIn("workspaces/trial_1", joined)
+
+                # Simulate prohibited direct edit by supervisor during a pause
+                def _bad_edit(_p: str) -> str:
+                    (ws.repo_dir / "calc.py").write_text("hacked\n", encoding="utf-8")
+                    return ""
+
+                sup2 = SupervisionController("continuous", workspace=ws, input_fn=_bad_edit, output_fn=outputs.append)
+                sup2.on_step_completed(1, "- read_file", ws.diff_stat())
+                self.assertTrue(sup2.events[0].direct_edit_detected)
+            finally:
+                ws.cleanup()
+
+    def test_checkpoint_fallback_fires_when_agent_skips_submit_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            src_repo = d / "src_repo"
+            base_commit = _init_sample_git_repo(src_repo)
+            ws = LocalGitWorkspace("org/calc", base_commit, d / "cache", source_repo_path=src_repo)
+            try:
+                fake_client = FakeGenAIClient(
+                    [
+                        _make_interaction(
+                            "i1",
+                            [
+                                SimpleNamespace(
+                                    type="function_call",
+                                    id="c1",
+                                    name="edit_file",
+                                    arguments={
+                                        "path": "calc.py",
+                                        "old_text": "    return a - b",
+                                        "new_text": "    return a + b",
+                                    },
+                                )
+                            ],
+                        ),
+                        _make_interaction(
+                            "i2",
+                            [
+                                SimpleNamespace(
+                                    type="function_call",
+                                    id="c2",
+                                    name="submit_patch",
+                                    arguments={"summary": "Done"},
+                                )
+                            ],
+                        ),
+                    ]
+                )
+                triggers: list[str] = []
+                sup = SupervisionController("checkpoint", prompt_fn=lambda h: triggers.append(h) or "")
+                res = run_coding_agent(
+                    task_id="org__calc-1",
+                    repository="org/calc",
+                    problem_statement="Fix add",
+                    workspace=ws,
+                    supervision=sup,
+                    client=fake_client,
+                    verbose=False,
+                )
+                self.assertTrue(res.submitted)
+                # Both fallback Checkpoint 1 (before edit_file) and Checkpoint 2 (on submit_patch) fired
+                self.assertEqual(len(triggers), 2)
+                self.assertIn("CHECKPOINT 1", triggers[0])
+                self.assertIn("CHECKPOINT 2", triggers[1])
+            finally:
+                ws.cleanup()
+
+    def test_recovers_from_400_missing_text_on_chained_interaction(self) -> None:
+        class FlakyClient:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, object]] = []
+                self.interactions = self
+                self._failed_once = False
+
+            def create(self, **kwargs):
+                self.calls.append(kwargs)
+                if len(self.calls) == 1:
+                    return _make_interaction(
+                        "turn_1",
+                        [
+                            SimpleNamespace(
+                                type="function_call",
+                                id="fc_1",
+                                name="edit_file",
+                                arguments={
+                                    "path": "calc.py",
+                                    "old_text": "    return a - b",
+                                    "new_text": "    return a + b",
+                                },
+                            )
+                        ],
+                    )
+                if not self._failed_once and "previous_interaction_id" in kwargs:
+                    self._failed_once = True
+                    raise RuntimeError("Error code: 400 - Missing text in content of type text.")
+                return _make_interaction(
+                    "turn_2_recovered",
+                    [
+                        SimpleNamespace(
+                            type="function_call",
+                            id="fc_2",
+                            name="submit_patch",
+                            arguments={"summary": "Recovered and submitted"},
+                        )
+                    ],
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            src_repo = d / "src_repo"
+            base_commit = _init_sample_git_repo(src_repo)
+            ws = LocalGitWorkspace("org/calc", base_commit, d / "cache", source_repo_path=src_repo)
+            try:
+                flaky = FlakyClient()
+                sup = SupervisionController("autonomous")
+                res = run_coding_agent(
+                    task_id="org__calc-1",
+                    repository="org/calc",
+                    problem_statement="Fix add",
+                    workspace=ws,
+                    supervision=sup,
+                    client=flaky,
+                    verbose=False,
+                )
+                self.assertTrue(res.submitted)
+                self.assertEqual(len(flaky.calls), 3)
+                # Third call recovered without previous_interaction_id and with recap prompt
+                self.assertNotIn("previous_interaction_id", flaky.calls[2])
+                self.assertIn("Continuing Task ID: org__calc-1", str(flaky.calls[2]["input"]))
+            finally:
+                ws.cleanup()

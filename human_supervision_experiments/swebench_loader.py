@@ -11,9 +11,9 @@ from collections import defaultdict
 from pathlib import Path
 
 SWEBENCH_DATASETS = {
-    "full": "princeton-nlp/SWE-bench",
-    "verified": "princeton-nlp/SWE-bench_Verified",
-    "lite": "princeton-nlp/SWE-bench_Lite",
+    "full": "SWE-bench/SWE-bench",
+    "verified": "SWE-bench/SWE-bench_Verified",
+    "lite": "SWE-bench/SWE-bench_Lite",
 }
 
 
