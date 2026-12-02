@@ -1,0 +1,20 @@
+{
+  "updated_at_utc": "2026-12-02T10:27:16.345461+00:00",
+  "model": "gemini-4-hydrogen",
+  "thinking_level": "medium",
+  "max_iterations": 20,
+  "seed": 42,
+  "backend": "docker",
+  "docker_image": "auto",
+  "command_timeout_seconds": 120,
+  "python_version": "3.12.3",
+  "google_genai_version": "3.6.1",
+  "tool_names": [
+    "run_shell",
+    "read_file",
+    "search_code",
+    "edit_file",
+    "submit_plan",
+    "submit_patch"
+  ]
+}

@@ -1,0 +1,19 @@
+trial_id,task_id,condition,repetition,supervisor_id,difficulty_tier,gold_patch_lines,modified_files,resolved,agent_seconds,supervision_seconds,wall_clock_seconds,iterations,input_tokens,output_tokens,intervention_count
+pydata__xarray-6992__autonomous__r1,pydata__xarray-6992,autonomous,1,,>4 hours,123,2,false,150.158,0.000,150.160,18,242008,6168,0
+sympy__sympy-13878__autonomous__r1,sympy__sympy-13878,autonomous,1,,>4 hours,156,1,true,303.046,0.000,303.049,20,373431,13723,0
+matplotlib__matplotlib-22719__autonomous__r1,matplotlib__matplotlib-22719,autonomous,1,,<15 min fix,4,1,true,138.300,0.000,138.302,19,280802,9796,0
+sympy__sympy-18199__autonomous__r1,sympy__sympy-18199,autonomous,1,,1-4 hours,50,1,false,128.571,0.000,128.573,16,131466,5162,0
+astropy__astropy-7671__autonomous__r1,astropy__astropy-7671,autonomous,1,,15 min - 1 hour,9,1,true,195.174,0.000,195.177,18,270671,15549,0
+pylint-dev__pylint-8898__autonomous__r1,pylint-dev__pylint-8898,autonomous,1,,1-4 hours,32,3,false,233.478,0.000,233.481,20,191857,7717,0
+astropy__astropy-14309__autonomous__r1,astropy__astropy-14309,autonomous,1,,<15 min fix,5,1,true,114.683,0.000,114.686,17,259016,5268,0
+django__django-16263__autonomous__r1,django__django-16263,autonomous,1,,1-4 hours,93,4,false,145.018,0.000,145.020,20,193535,9143,0
+django__django-13315__autonomous__r1,django__django-13315,autonomous,1,,15 min - 1 hour,12,1,true,160.759,0.000,160.761,20,304664,10427,0
+django__django-13315__failure_triggered__r1,django__django-13315,failure_triggered,1,supervisor_1,15 min - 1 hour,12,1,true,173.208,0.000,173.213,20,209653,9892,0
+sympy__sympy-18199__checkpoint__r1,sympy__sympy-18199,checkpoint,1,supervisor_1,1-4 hours,50,1,false,118.515,575.228,693.896,15,135990,6438,2
+pylint-dev__pylint-8898__failure_triggered__r1,pylint-dev__pylint-8898,failure_triggered,1,supervisor_1,1-4 hours,32,3,false,176.661,63.179,240.044,20,229304,9571,0
+sympy__sympy-13878__checkpoint__r1,sympy__sympy-13878,checkpoint,1,supervisor_1,>4 hours,156,1,true,441.603,190.095,631.884,18,320286,13511,0
+pydata__xarray-6992__continuous__r1,pydata__xarray-6992,continuous,1,supervisor_1,>4 hours,123,2,false,890.819,659.837,1551.464,20,307772,8732,2
+astropy__astropy-14309__failure_triggered__r1,astropy__astropy-14309,failure_triggered,1,supervisor_1,<15 min fix,5,1,true,127.759,0.000,127.762,16,200192,4815,0
+django__django-16263__continuous__r1,django__django-16263,continuous,1,supervisor_1,1-4 hours,93,4,false,208.667,702.788,915.128,20,204312,15481,0
+matplotlib__matplotlib-22719__continuous__r1,matplotlib__matplotlib-22719,continuous,1,supervisor_1,<15 min fix,4,1,true,185.166,755.638,941.873,19,240036,8467,1
+astropy__astropy-7671__checkpoint__r1,astropy__astropy-7671,checkpoint,1,supervisor_1,15 min - 1 hour,9,1,true,202.304,167.968,370.401,18,247831,12730,2
